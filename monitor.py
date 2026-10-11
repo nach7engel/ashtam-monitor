@@ -31,16 +31,40 @@ def fetch_text():
     return soup.get_text("\n", strip=True)
 
 
+STOP = re.compile(r"^(?:Vistas|Publicaci[oó]n|Modificaci[oó]n|FECHA DE VIGENCIA|Compartir|Imprimir)\b", re.I)
+
+
 def parse(text):
-    """Extrae vigencia y bloque(s) ASHTAM de texto plano de la página."""
-    vig = re.search(r"(?:VALIDITY DATE TIL|HASTA)\D{0,20}(\d{10,12})", text, re.I)
-    # bloque que empieza en "(ASHTAM" y termina en el ")" que cierra el mensaje
-    blocks = re.findall(r"\(ASHTAM\s+\w+.*?\)\s*(?=\n|$)", text, re.S)
-    blocks = [re.sub(r"\n+", "\n", b).strip() for b in blocks]
+    """Extrae cada ASHTAM de la página: campos A) a K) y su vigencia."""
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    blocks, vals = [], []
+    i = 0
+    while i < len(lines):
+        if re.match(r"\(ASHTAM\b", lines[i]):
+            prev = " ".join(lines[max(0, i - 6):i])
+            vm = re.findall(r"(?:VALIDITY DATE TIL|HASTA)\D{0,20}(\d{10,12})", prev, re.I)
+            chunk, seen_k, j = [], False, i
+            while j < len(lines):
+                l = lines[j]
+                if j > i and (STOP.match(l) or re.match(r"\(ASHTAM\b", l)):
+                    break
+                chunk.append(l)
+                if re.match(r"K\)", l):
+                    seen_k = True
+                if seen_k and l.endswith(")") and l != "K)":
+                    j += 1
+                    break
+                j += 1
+            joined = " ".join(chunk)
+            parts = re.split(r"\s+(?=[A-K]\)(?:\s|$))", joined)
+            blocks.append("\n".join(x.strip() for x in parts))
+            vals.append(vm[-1] if vm else "")
+            i = j
+        else:
+            i += 1
     mod = re.search(r"Modificaci[oó]n:\s*([\d/]+)", text)
-    return {"validity": vig.group(1) if vig else "",
-            "modified": mod.group(1) if mod else "",
-            "blocks": blocks}
+    return {"validity": vals[0] if vals else "", "validities": vals,
+            "modified": mod.group(1) if mod else "", "blocks": blocks}
 
 
 def coords(block):
@@ -184,16 +208,15 @@ def main():
     data = parse(fetch_text())
     if not data["blocks"]:
         sys.exit("No encontré ningún ASHTAM en la página (¿cambió el formato o bloquearon la IP?)")
-    digest = hashlib.sha256("\n".join(data["blocks"]).encode()).hexdigest()
+    digest = hashlib.sha256("\n".join(data["blocks"] + data["validities"]).encode()).hexdigest()
     old = json.loads(STATE.read_text()) if STATE.exists() else {}
     if digest == old.get("hash") and not FORCE:
         print("Sin cambios."); return
 
     primero = not old
     title = "ASHTAM monitor activo" if primero else "El ASHTAM ha sido actualizado"
-    body = "\n\n".join(data["blocks"])
-    if data["validity"]:
-        body = f"Vigente hasta: {data['validity']}\n\n" + body
+    body = "\n\n".join((f"Vigente hasta: {v}\n" if v else "") + b
+                        for b, v in zip(data["blocks"], data["validities"]))
     for b in data["blocks"]:
         al = airport_lines(b)
         if al:
