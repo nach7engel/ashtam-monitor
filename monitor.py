@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Monitor del ASHTAM de Aerocivil -> notificación ntfy (texto + mapa)."""
-import hashlib, json, os, re, sys
+import hashlib, json, os, re, smtplib, sys
+from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,6 +32,7 @@ def fetch_text():
     return soup.get_text("\n", strip=True)
 
 
+ASH_START = re.compile(r"^\(?\s*ASHTAM\s+\d")
 STOP = re.compile(r"^(?:Vistas|Publicaci[oó]n|Modificaci[oó]n|FECHA DE VIGENCIA|Compartir|Imprimir)\b", re.I)
 
 
@@ -40,14 +42,16 @@ def parse(text):
     blocks, vals = [], []
     i = 0
     while i < len(lines):
-        if re.match(r"\(ASHTAM\b", lines[i]):
+        if ASH_START.match(lines[i]):
             prev = " ".join(lines[max(0, i - 6):i])
             vm = re.findall(r"(?:VALIDITY DATE TIL|HASTA)\D{0,20}(\d{10,12})", prev, re.I)
             chunk, seen_k, j = [], False, i
             while j < len(lines):
                 l = lines[j]
-                if j > i and (STOP.match(l) or re.match(r"\(ASHTAM\b", l)):
+                if j > i and (STOP.match(l) or ASH_START.match(l)):
                     break
+                if seen_k and re.search(r"[a-záéíóúñ]", l):
+                    break  # tras el campo K, el texto del ASHTAM va en mayúsculas
                 chunk.append(l)
                 if re.match(r"K\)", l):
                     seen_k = True
@@ -201,12 +205,49 @@ def ntfy_image(path, caption):
     r.raise_for_status()
 
 
+def send_email(subject, body, images):
+    """Correo por SMTP (opcional): texto completo + mapas adjuntos."""
+    user = os.getenv("EMAIL_USER", "")
+    pwd = os.getenv("EMAIL_PASSWORD", "")
+    to = [x.strip() for x in os.getenv("EMAIL_TO", "").split(",") if x.strip()]
+    if not (user and pwd and to):
+        print("Correo: sin configurar, se omite.")
+        return True
+    host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
+    port = int(os.getenv("SMTP_PORT") or "587")
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = ", ".join(to)
+    msg["Subject"] = subject
+    msg.set_content(body)
+    for i, img in enumerate(images, 1):
+        msg.add_attachment(Path(img).read_bytes(), maintype="image", subtype="png",
+                           filename=f"ashtam_mapa_{i}.png")
+    try:
+        if port == 465:
+            srv = smtplib.SMTP_SSL(host, port, timeout=30)
+        else:
+            srv = smtplib.SMTP(host, port, timeout=30)
+            srv.starttls()
+        with srv:
+            srv.login(user, pwd)
+            srv.send_message(msg)
+        print(f"Correo enviado a {len(to)} dirección(es).")
+        return True
+    except Exception as e:  # no detener el aviso por ntfy si falla el correo
+        print("Correo: ERROR ->", repr(e))
+        return False
+
+
 def main():
     if not NTFY_TOPIC:
         sys.exit("Falta el secret NTFY_TOPIC")
     STATE.parent.mkdir(exist_ok=True)
-    data = parse(fetch_text())
+    text = fetch_text()
+    data = parse(text)
     if not data["blocks"]:
+        print("DIAGNÓSTICO: caracteres leídos:", len(text))
+        print("Líneas con 'ASHTAM':", [l for l in text.split("\n") if "ASHTAM" in l.upper()][:8])
         sys.exit("No encontré ningún ASHTAM en la página (¿cambió el formato o bloquearon la IP?)")
     digest = hashlib.sha256("\n".join(data["blocks"] + data["validities"]).encode()).hexdigest()
     old = json.loads(STATE.read_text()) if STATE.exists() else {}
@@ -227,10 +268,24 @@ def main():
             body += "\n\nAerovías/VOR comprometidos (" + field(b, "C") + "):\n" + "\n".join(rl)
     body += "\n\nRutas según AIP Colombia AIRAC 67/24 (nov 2024); verifique con la carta vigente."
     link = skyvector_link(data["blocks"][0])
-    ntfy_text(title, body, link)
+    maps = []
     for i, b in enumerate(data["blocks"]):
-        if make_map(b, MAP):
-            ntfy_image(MAP, field(b, "A") + " - " + field(b, "E"))
+        path = Path(f"state/ashtam_{i}.png")
+        if make_map(b, path):
+            maps.append((path, field(b, "A") + " - " + field(b, "E")))
+    ok = []
+    try:
+        ntfy_text(title, body, link)
+        for path, cap in maps:
+            ntfy_image(path, cap)
+        ok.append(True)
+    except Exception as e:
+        print("ntfy: ERROR ->", repr(e))
+        ok.append(False)
+    ok.append(send_email(title, body + "\n\nSkyVector: " + link + "\nPágina: " + URL,
+                         [m[0] for m in maps]))
+    if not any(ok):
+        sys.exit("No se pudo enviar por ningún canal.")
     STATE.parent.mkdir(exist_ok=True)
     STATE.write_text(json.dumps({"hash": digest, **{k: data[k] for k in ("validity", "modified")}}))
     print("Notificación enviada.")
