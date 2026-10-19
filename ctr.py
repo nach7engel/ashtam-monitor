@@ -5,7 +5,11 @@ from pathlib import Path
 
 from navroutes import inside, _nm
 
-DATA = json.loads((Path(__file__).parent / "data" / "ctr.json").read_text())
+try:
+    DATA = json.loads((Path(__file__).parent / "data" / "ctr.json").read_text())
+except Exception as e:  # un problema con los CTR nunca debe detener los avisos
+    print("CTR: no pude cargar data/ctr.json ->", repr(e))
+    DATA = {"ctr": []}
 
 
 def circle_poly(lat, lon, nm, n=72):
@@ -105,8 +109,8 @@ def lines(zones, sources, missing_icao=()):
         parts = []
         for r in res:
             if r["hit"]:
-                v = {"solapa": "vertical: solapa", "sin solape": "vertical: SIN solape",
-                     "n/d": "vertical: sin datos"}[r["vert"]]
+                v = {"solapa": "vertical conflict: YES", "sin solape": "vertical conflict: NO",
+                     "n/d": "vertical conflict: N/A"}[r["vert"]]
                 parts.append(f"{r['src']} ENTRA ({v})")
             else:
                 parts.append(f"{r['src']} no entra")

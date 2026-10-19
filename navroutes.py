@@ -134,3 +134,52 @@ def summary_lines(aff):
     for r in aff["missing"]:
         out.append(f"{r} citada en H: sin datos en la base cargada")
     return out
+
+
+def affected_multi(block_h, sources):
+    """Tramos de aerovía y VOR afectados por cada fuente de ceniza.
+
+    sources: [{'src','key','poly','levels','current'}] -> ASHTAM, Advisory obs./est. y pronósticos.
+    El campo H del ASHTAM solo acota los tramos de la fuente ASHTAM; para el
+    Advisory se usa la ruta completa y se recorta con cada polígono."""
+    named = parse_h(block_h or "")
+    pieces, pts, vors = [], [], {}
+    h_ids = set(re.findall(r"\b([A-Z]{3})\b", block_h or ""))
+    for s in sources:
+        poly = s["poly"]
+        if len(poly) < 3:
+            continue
+        is_ash = s["key"] == "ASHTAM"
+        for rid, rp in ROUTES.items():
+            i0, i1 = 0, len(rp) - 1
+            sp = named.get(rid) if is_ash else None
+            if sp:
+                a, b = _idx(rp, sp[0]), _idx(rp, sp[1])
+                if a is not None and b is not None and a != b:
+                    i0, i1 = min(a, b), max(a, b)
+            for i in range(i0, i1):
+                A, B = rp[i], rp[i + 1]
+                for p0, p1 in clip((A["lat"], A["lon"]), (B["lat"], B["lon"]), poly):
+                    pieces.append({"route": rid, "frm": A["name"], "to": B["name"],
+                                   "p0": p0, "p1": p1, "nm": _nm(p0, p1),
+                                   "lower": A.get("lower"), "upper": A.get("upper"),
+                                   "mea": A.get("mea"), "cls": A.get("cls"),
+                                   "in_h": is_ash and rid in named,
+                                   "src": s["src"], "key": s["key"], "levels": s["levels"],
+                                   "current": s["current"]})
+                    pts += [p0, p1]
+        for v in VORS:
+            if inside((v["lat"], v["lon"]), poly):
+                e = vors.setdefault(v["ident"], {**v, "srcs": [], "citado": False})
+                e["srcs"].append(s["key"])
+    for v in VORS:  # VOR citados en el campo H del ASHTAM
+        if v["ident"] in h_ids and re.search(rf"VOR\S*\s+{v['ident']}\b", block_h or ""):
+            e = vors.setdefault(v["ident"], {**v, "srcs": [], "citado": False})
+            e["citado"] = True
+    for v in vors.values():
+        pts.append((v["lat"], v["lon"]))
+    ash_pieces = {p["route"] for p in pieces if p["key"] == "ASHTAM"}
+    return {"pieces": pieces, "vors": list(vors.values()), "pts": pts, "named": named,
+            "missing": [r for r in named if r not in ROUTES],
+            "no_cross": [r for r in named if r in ROUTES and r not in ash_pieces
+                         and any(s["key"] == "ASHTAM" and len(s["poly"]) >= 3 for s in sources)]}
