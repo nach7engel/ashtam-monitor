@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Monitor del ASHTAM de Aerocivil -> notificación ntfy (texto + mapa)."""
-import hashlib, json, os, re, smtplib, sys
+import hashlib, json, os, re, smtplib, sys, time
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import quote
@@ -9,7 +9,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from airports import nearby, compass
-from navroutes import affected, summary_lines
+from navroutes import affected, affected_multi, summary_lines
 import advisory as adv_mod
 import ctr as ctr_mod
 
@@ -17,8 +17,8 @@ URL = os.getenv("ASHTAM_URL",
     "https://www.aerocivil.gov.co/proveedor_servicios/publicaciones/4410/ashtam/")
 ADVISORY_URL = os.getenv("ADVISORY_URL") or ("https://www.ospo.noaa.gov/products/atmosphere/"
                                               "vaac/volcanoes/PURACE.html")
-APP_NAME, VERSION, AUTHOR = "AshWatch", "1.0.2", "Jorge Gonzalez"
-FOOT_GRAPH = f"By {AUTHOR} © 2026\n{APP_NAME}\nVersión {VERSION}"
+APP_NAME, VERSION, AUTHOR = "AshWatch", "1.0.3 (Beta)", "Jorge Gonzalez"
+FOOT_GRAPH = f"By {AUTHOR} © 2026\n{APP_NAME}\nVersion {VERSION}"
 FOOT_TXT = f"{APP_NAME} v{VERSION} | By {AUTHOR} © 2026"
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
@@ -31,9 +31,21 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
 
 
 def fetch_text(url=None):
-    r = requests.get(url or URL, headers=HEADERS, timeout=60)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
+    last = None
+    for i in range(3):  # hasta 3 intentos por si la página tarda o falla una vez
+        try:
+            r = requests.get(url or URL, headers=HEADERS, timeout=60)
+            r.raise_for_status()
+            return _clean(r.text)
+        except Exception as e:
+            last = e
+            print(f"Lectura {url or URL} intento {i + 1}/3 falló: {e!r}")
+            time.sleep(4)
+    raise last
+
+
+def _clean(html):
+    soup = BeautifulSoup(html, "html.parser")
     for t in soup(["script", "style", "noscript"]):
         t.decompose()
     return soup.get_text("\n", strip=True)
@@ -113,9 +125,42 @@ def airport_lines(block):
     return out
 
 
-def route_lines(block):
-    aff = affected(field(block, "H"), coords(field(block, "F")))
-    return summary_lines(aff)
+SHORT = {"ASHTAM": "ASHTAM", "OBS": "Adv. obs.", "EST": "Adv. est.",
+         "+6": "Adv. +6 h", "+12": "Adv. +12 h", "+18": "Adv. +18 h"}
+ORDER = ["ASHTAM", "OBS", "EST", "+6", "+12", "+18"]
+
+
+def route_lines(block, adv=None):
+    """Aerovías y VOR afectados por el ASHTAM y por cada capa del Advisory."""
+    aff = affected_multi(field(block, "H") if block else "", plume_sources(block, adv))
+    groups = {}
+    for p in aff["pieces"]:
+        g = groups.setdefault((p["route"], p["frm"], p["to"]), {"p": p, "src": {}})
+        g["src"].setdefault(p["key"], {"nm": 0.0, "levels": p["levels"]})["nm"] += p["nm"]
+    out = []
+    for (rid, frm, to), g in groups.items():
+        p = g["p"]
+        parts = []
+        for k in sorted(g["src"], key=ORDER.index):
+            d = g["src"][k]
+            v = ctr_mod.vertical(d["levels"], {"lower": p["lower"], "upper": p["upper"]})
+            vt = {"solapa": "vertical conflict: YES", "sin solape": "vertical conflict: NO",
+                  "n/d": "vertical conflict: N/A"}[v]
+            nm = f"{d['nm']:.0f}" if d["nm"] >= 1 else "<1"
+            parts.append(f"{SHORT[k]} {nm} NM ({vt})")
+        lim = f" [{p['lower'] or '?'}/{p['upper'] or '?'}" + (f", MEA {p['mea']}" if p["mea"] else "") + "]"
+        h = " (citada en H)" if p["in_h"] else ""
+        out.append(f"{rid} {frm}-{to}{lim}{h}: " + "; ".join(parts))
+    for v in aff["vors"]:
+        why = [SHORT[k] for k in sorted(set(v["srcs"]), key=ORDER.index)]
+        if v["citado"]:
+            why.append("citado en H")
+        out.append(f"VOR {v['ident']} ({v['name']}): " + ", ".join(why))
+    for r in aff["no_cross"]:
+        out.append(f"{r} citada en H pero su tramo no cruza el área F")
+    for r in aff["missing"]:
+        out.append(f"{r} citada en H: sin datos en la base cargada")
+    return out
 
 
 def plume_sources(block, adv):
@@ -125,13 +170,13 @@ def plume_sources(block, adv):
         poly = coords(field(block, "F"))
         lv = LEVEL_RE.search(field(block, "F"))
         if len(poly) >= 3:
-            out.append({"src": "ASHTAM", "poly": poly, "current": True,
+            out.append({"src": "ASHTAM", "key": "ASHTAM", "poly": poly, "current": True,
                         "levels": f"{lv[1]}/{lv[2]}" if lv else ""})
     if adv:
         for L in adv["layers"]:
             if len(L["poly"]) >= 3:
                 out.append({"src": "Advisory " + adv_mod.ES.get(L["key"], L["key"]),
-                            "poly": L["poly"], "levels": L["levels"],
+                            "key": L["key"], "poly": L["poly"], "levels": L["levels"],
                             "current": L["key"] in ("OBS", "EST")})
     return out
 
@@ -151,7 +196,7 @@ def ctr_for(block, adv):
     return ctr_mod.lines(zones, srcs, missing)
 
 
-ADV_STYLE = {"OBS": ("#6A1B9A", "--"), "EST": ("#6A1B9A", "--"), "+6": ("#1565C0", "-."),
+ADV_STYLE = {"OBS": ("#6A1B9A", "--"), "EST": ("#6A1B9A", "--"), "+6": ("#1565C0", (0, (4, 1.5, 1, 1.5))),
              "+12": ("#2E7D32", ":"), "+18": ("#616161", (0, (1, 3)))}
 
 
@@ -169,12 +214,11 @@ def make_map(block, path, adv=None):
         volcano = [adv["psn"]]
     ref = ref_point(block) if block else (adv["psn"] if adv else None)
     apts = nearby(ref, max_nm=50, min_n=1, max_n=4)
-    aff = affected(field(block, "H"), poly) if block else \
-        {"pieces": [], "vors": [], "pts": []}
+    srcs = plume_sources(block, adv)
+    aff = affected_multi(field(block, "H") if block else "", srcs)
     layers = adv["layers"] if adv else []
     advpts = [pt for L in layers for pt in L["poly"]]
     zones = ctr_mod.zones_near(ref, 40)
-    srcs = plume_sources(block, adv)
     zres = {z["icao"] + z.get("kind", "CTR"): ctr_mod.evaluate(z, srcs) for z in zones}
     zpts = [pt for z in zones for pt in z["_poly"]]
     allpts = poly + volcano + advpts + zpts + [(x["lat"], x["lon"]) for x in apts] + aff["pts"]
@@ -199,11 +243,13 @@ def make_map(block, path, adv=None):
         ax.add_feature(cf.BORDERS.with_scale("10m"), linewidth=0.6, linestyle="--")
         ax.gridlines(draw_labels=True, linewidth=0.3)
         kw = {"transform": ccrs.PlateCarree()}
+        xc = ccrs.PlateCarree()._as_mpl_transform(ax)
     except Exception:
         fig, ax = plt.subplots(figsize=(8, 8))
         ax.set_xlim(ext[0], ext[1]); ax.set_ylim(ext[2], ext[3])
         ax.set_aspect("equal"); ax.grid(alpha=.3)
         kw = {}
+        xc = "data"
     handles = []
     # CTR / ATZ del AIP (contorno verde azulado)
     for z in zones:
@@ -252,22 +298,38 @@ def make_map(block, path, adv=None):
         ax.plot(volcano[0][1], volcano[0][0], "^", color="black", ms=11, zorder=4, **kw)
         nm = field(block, "C") if block else adv["volcano"]
         ax.text(volcano[0][1], volcano[0][0], "  " + nm, fontsize=9, weight="bold", **kw)
+    def note(lon, lat, text, dx=5, dy=5, ha="left", va="bottom", **st):
+        ax.annotate(text, xy=(lon, lat), xycoords=xc, xytext=(dx, dy),
+                    textcoords="offset points", ha=ha, va=va, zorder=8, **st)
+
+    # Aerovías afectadas: solo el tramo dentro de algún polígono (ASHTAM o Advisory),
+    # en rojo y delgado. El detalle por fuente va en el texto del aviso.
+    import matplotlib.patheffects as pe
     for pc in aff["pieces"]:
-        ax.plot([pc["p0"][1], pc["p1"][1]], [pc["p0"][0], pc["p1"][0]],
-                color="#C00000", lw=4, solid_capstyle="round", zorder=5, **kw)
-        ax.text((pc["p0"][1] + pc["p1"][1]) / 2, (pc["p0"][0] + pc["p1"][0]) / 2,
-                " " + pc["route"], fontsize=9, weight="bold", color="#C00000",
-                zorder=6, **kw)
+        xs = [pc["p0"][1], pc["p1"][1]]; ys = [pc["p0"][0], pc["p1"][0]]
+        ax.plot(xs, ys, color="white", lw=3.8, solid_capstyle="butt", zorder=5, **kw)
+        ax.plot(xs, ys, color="#C00000", lw=2.0, solid_capstyle="butt", zorder=5.5, **kw)
+    best = {}  # una etiqueta por aerovía, sobre su tramo más largo
+    for pc in aff["pieces"]:
+        if pc["route"] not in best or pc["nm"] > best[pc["route"]]["nm"]:
+            best[pc["route"]] = pc
+    for rid, pc in best.items():
+        note((pc["p0"][1] + pc["p1"][1]) / 2, (pc["p0"][0] + pc["p1"][0]) / 2, rid,
+             dx=6, dy=6, fontsize=8.5, weight="bold", color="#C00000",
+             path_effects=[pe.withStroke(linewidth=2.5, foreground="white")])
+    if aff["pieces"]:
+        handles.append(Line2D([], [], color="#C00000", lw=2.0,
+                              label="Aerovía afectada (tramo dentro de la pluma)"))
     for v in aff["vors"]:
         ax.plot(v["lon"], v["lat"], "D", color="#C00000", ms=8,
                 markeredgecolor="white", zorder=6, **kw)
-        ax.text(v["lon"], v["lat"], "  VOR " + v["ident"], fontsize=9,
-                weight="bold", color="#C00000", zorder=6, **kw)
+        note(v["lon"], v["lat"], "VOR " + v["ident"], dx=-7, dy=7, ha="right",
+             fontsize=9, weight="bold", color="#C00000")
     for x in apts:
         ax.plot(x["lon"], x["lat"], "o", color="#185FA5", ms=7,
                 markeredgecolor="white", **kw)
-        ax.text(x["lon"], x["lat"], f"  {x['icao']} {x['name']}",
-                fontsize=8, color="#0C447C", va="top", **kw)
+        note(x["lon"], x["lat"], f"{x['icao']} {x['name']}", dx=7, dy=-7, va="top",
+             fontsize=8, color="#0C447C")
     if block:
         head = block.splitlines()[0].lstrip("(")
         title = f"{head} | {field(block, 'A')} | {field(block, 'E')}"
@@ -277,7 +339,8 @@ def make_map(block, path, adv=None):
         title += f"\nAdvisory VAAC {adv['nr']} | DTG {adv['dtg']}"
     ax.set_title(title, fontsize=10)
     if handles:
-        ax.legend(handles=handles, loc="upper left", fontsize=7.5, framealpha=0.92)
+        ax.legend(handles=handles, loc="upper left", fontsize=7.5, framealpha=0.92,
+                  handlelength=4.2)
     fig.text(0.5, 0.0, FOOT_GRAPH, ha="center", va="top", fontsize=8,
              color="#444444", linespacing=1.3)
     fig.savefig(path, dpi=130, bbox_inches="tight")
@@ -293,17 +356,22 @@ def skyvector_link(block):
 
 
 def cut_bytes(text, n=3990):
+    """Corta a n bytes (límite de ntfy) conservando siempre el pie final."""
     b = text.encode("utf-8")
-    return text if len(b) <= n else b[:n].decode("utf-8", "ignore") + "…"
+    if len(b) <= n:
+        return text
+    tail = ("\n\n" + FOOT_TXT) if text.endswith(FOOT_TXT) else ""
+    room = n - len(tail.encode("utf-8")) - 4
+    return b[:room].decode("utf-8", "ignore") + "…" + tail
 
 
-def ntfy_text(title, message, click, map_url=None):
+def ntfy_text(title, message, click, repo_url=None):
     r = requests.post(NTFY_SERVER, timeout=30, json={
         "topic": NTFY_TOPIC, "title": title, "message": cut_bytes(message),
         "priority": 4, "tags": ["volcano", "warning"], "click": click,
         "actions": [{"action": "view", "label": "Ver ASHTAM", "url": URL},
                     {"action": "view", "label": "Advisory", "url": ADVISORY_URL}]
-                   + ([{"action": "view", "label": "Mapa", "url": map_url}] if map_url else [])})
+                   + ([{"action": "view", "label": "Repositorio", "url": repo_url}] if repo_url else [])})
     r.raise_for_status()
 
 
@@ -370,11 +438,6 @@ def ashtam_section(data, label):
         al = airport_lines(b)
         if al:
             body += "\n\nAeropuertos cercanos (" + field(b, "C") + "):\n" + "\n".join(al)
-    for b in data["blocks"]:
-        rl = route_lines(b)
-        if rl:
-            body += "\n\nAerovías/VOR comprometidos (" + field(b, "C") + "):\n" + "\n".join(rl)
-    body += "\n\nRutas según AIP Colombia AIRAC 67/24 (nov 2024); verifique con la carta vigente."
     nums = [m.group(1) for b in data["blocks"] for m in [re.search(r"ASHTAM\s+(\d+)", b)] if m]
     return f"=== ASHTAM {', '.join(nums)} | {label} ===\n" + body
 
@@ -426,13 +489,24 @@ def main():
     ash_hash = hashlib.sha256("\n".join(data["blocks"] + data["validities"]).encode()).hexdigest() if data else None
     ash_changed = bool(data) and ash_hash != old_ash.get("hash")
     adv_changed = bool(adv) and adv["hash"] != old_adv.get("hash")
+    print("ASHTAM  :", ", ".join(re.search(r"ASHTAM\s+(\d+)", b).group(1) for b in data["blocks"]
+                                if re.search(r"ASHTAM\s+(\d+)", b)) if data else "NO LEÍDO",
+          "| huella", (ash_hash or "-")[:8], "| guardada", (old_ash.get("hash") or "-")[:8],
+          "| cambió:", ash_changed)
+    print("ADVISORY:", f"{adv['nr']} DTG {adv['dtg']}" if adv else "NO LEÍDO",
+          "| huella", (adv["hash"] if adv else "-")[:8], "| guardada", (old_adv.get("hash") or "-")[:8],
+          "| cambió:", adv_changed)
     if not (ash_changed or adv_changed or FORCE):
-        print("Sin cambios."); return
+        print("Sin cambios en ninguno de los dos."); return
 
     pairs = pair_blocks(data["blocks"] if data else [], adv)
     ctr_txt, ctr_cur, ctr_fc = [], [], []
     for b_, a_ in pairs:
-        l_, c_, f_ = ctr_for(b_, a_)
+        try:
+            l_, c_, f_ = ctr_for(b_, a_)
+        except Exception as e:
+            print("CTR: ERROR ->", repr(e))
+            l_, c_, f_ = ["CTR/ATZ: no se pudo evaluar (ver registro)"], [], []
         ctr_txt += l_; ctr_cur += c_; ctr_fc += f_
 
     if not old:
@@ -462,6 +536,18 @@ def main():
     elif ctr_fc:
         title += " | pronóstico entra a " + ", ".join(dict.fromkeys(ctr_fc))
     body = "\n\n".join(t for _, t in secs)
+    rt = []
+    for b_, a_ in pairs:
+        try:
+            r_ = route_lines(b_, a_)
+        except Exception as e:
+            print("Aerovías: ERROR ->", repr(e))
+            r_ = ["no se pudieron evaluar (ver registro)"]
+        if r_:
+            rt.append((f"{field(b_, 'C')}:\n" if b_ else "") + "\n".join(r_))
+    if rt:
+        body += ("\n\n=== AEROVÍAS / VOR AFECTADOS (ASHTAM + Advisory) ===\n" + "\n".join(rt)
+                 + "\nRutas según AIP Colombia AIRAC 67/24 (nov 2024); verifique con la carta vigente.")
     if ctr_txt:
         body += "\n\n=== CTR / ATZ (AIP) ===\n" + "\n".join(ctr_txt)
     body += "\n\n" + FOOT_TXT
@@ -473,19 +559,23 @@ def main():
     else:
         link = URL
     repo = os.getenv("GITHUB_REPOSITORY", "")
-    map_url = (f"{os.getenv('GITHUB_SERVER_URL', 'https://github.com')}/{repo}"
-               "/blob/main/state/ashtam_0.png") if repo else None
+    repo_url = f"{os.getenv('GITHUB_SERVER_URL', 'https://github.com')}/{repo}" if repo else None
     maps = []
     for i, (b, a) in enumerate(pairs):
         path = Path(f"state/ashtam_{i}.png")
-        if make_map(b, path, a):
+        try:
+            drawn = make_map(b, path, a)
+        except Exception as e:
+            print("Mapa: ERROR ->", repr(e))
+            drawn = False
+        if drawn:
             cap = " | ".join(x for x in [
                 (field(b, "A") + " - " + field(b, "E")) if b else "",
                 f"Advisory {a['nr']}" if a else ""] if x)
             maps.append((path, cap))
     ok = []
     try:
-        ntfy_text(title, body, link, map_url)
+        ntfy_text(title, body, link, repo_url)
         for path, cap in maps:
             ntfy_image(path, cap)
         ok.append(True)
@@ -493,8 +583,8 @@ def main():
         print("ntfy: ERROR ->", repr(e))
         ok.append(False)
     mail = body + "\n\nSkyVector: " + link + "\nASHTAM: " + URL + "\nAdvisory: " + ADVISORY_URL
-    if map_url:
-        mail += f"\nMapa guardado: {map_url}"
+    if repo_url:
+        mail += f"\nRepositorio: {repo_url}"
     ok.append(send_email(title, mail, [m[0] for m in maps]))
     if not any(ok):
         sys.exit("No se pudo enviar por ningún canal.")
