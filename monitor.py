@@ -17,7 +17,7 @@ URL = os.getenv("ASHTAM_URL",
     "https://www.aerocivil.gov.co/proveedor_servicios/publicaciones/4410/ashtam/")
 ADVISORY_URL = os.getenv("ADVISORY_URL") or ("https://www.ospo.noaa.gov/products/atmosphere/"
                                               "vaac/volcanoes/PURACE.html")
-APP_NAME, VERSION, AUTHOR = "AshWatch", "1.0.3 (Beta)", "Jorge Gonzalez"
+APP_NAME, VERSION, AUTHOR = "AshWatch", "1.0.3 (Beta)", "Dispatch Standards - Avianca Group"
 FOOT_GRAPH = f"By {AUTHOR} © 2026\n{APP_NAME}\nVersion {VERSION}"
 FOOT_TXT = f"{APP_NAME} v{VERSION} | By {AUTHOR} © 2026"
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
