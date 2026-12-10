@@ -1,0 +1,254 @@
+{
+ "_formato": "Procedimientos que usa la aerolínea. wpt: coordenadas 'ddmmss.ssN dddmmss.ssW' (AIP AD 2 SKPP-21). legs: from/to, alt [desde, hasta] en FT AMSL (restricción mínima publicada), type TF (por defecto), DF (directo a, se dibuja recto) o RF (arco con center y turn L/R). missed: aproximación frustrada (se evalúa siempre, se dibuja solo si está afectada). label: fijo donde va la placa y su desplazamiento en puntos.",
+ "fuente": "AIP Colombia SKPP AD 2.12 / AD 2 SKPP-21 (WPT, A 71/26) / tablas RNP Z 08/26, RVFP 26, SID RWY 26 (A 72/26, 09 JUL 2026)",
+ "airports": [
+  {
+   "icao": "SKPP",
+   "name": "POPAYAN",
+   "arp": "022715.67N 0763635.27W",
+   "runways": [
+    {
+     "id": "08/26",
+     "ends": {
+      "08": "022705.63N 0763703.39W",
+      "26": "022725.67N 0763606.91W"
+     }
+    }
+   ],
+   "wpt": {
+    "OBDOX": "023116.00N 0764846.00W",
+    "NIBGI": "021755.93N 0764451.35W",
+    "GENTO": "023531.00N 0763640.00W",
+    "PP401": "022530.85N 0764131.60W",
+    "PP402": "022337.09N 0764651.02W",
+    "PP405": "023230.53N 0763949.10W",
+    "PP406": "023347.39N 0764135.31W",
+    "PP407": "022902.96N 0763955.75W",
+    "PP408": "023045.93N 0763507.03W",
+    "PP409": "022935.86N 0763315.79W",
+    "PP410": "022806.64N 0763411.26W",
+    "PP901": "022608.44N 0763945.44W",
+    "PP905": "023437.56N 0763510.15W",
+    "PPC02": "023125.06N 0764045.86W",
+    "PPC03": "022926.29N 0763439.22W",
+    "PPN": "022656.00N 0763651.00W",
+    "CLO": "032403.00N 0762423.00W",
+    "RWY08": "022705.63N 0763703.39W",
+    "RWY26": "022725.67N 0763606.91W"
+   },
+   "procedures": [
+    {
+     "id": "RNPZ08",
+     "kind": "APP",
+     "name": "RNP Z RWY 08 (vía OBDOX)",
+     "roles": {
+      "OBDOX": "IAF",
+      "PP402": "IF",
+      "PP401": "FAF"
+     },
+     "label": {
+      "at": "OBDOX",
+      "dx": -8,
+      "dy": 30
+     },
+     "legs": [
+      {
+       "from": "OBDOX",
+       "to": "PP402",
+       "alt": [
+        10000,
+        9000
+       ]
+      },
+      {
+       "from": "PP402",
+       "to": "PP401",
+       "alt": [
+        9000,
+        7200
+       ]
+      },
+      {
+       "from": "PP401",
+       "to": "RWY08",
+       "alt": [
+        7200,
+        5688
+       ]
+      }
+     ],
+     "missed": [
+      {
+       "from": "RWY08",
+       "to": "PP405",
+       "type": "DF",
+       "alt": [
+        5688,
+        7900
+       ]
+      },
+      {
+       "from": "PP405",
+       "to": "OBDOX",
+       "alt": [
+        7900,
+        10000
+       ]
+      }
+     ]
+    },
+    {
+     "id": "RVFP26",
+     "kind": "APP",
+     "name": "RNP VISUAL RWY 26",
+     "roles": {
+      "GENTO": "IAF",
+      "OBDOX": "IAF",
+      "PP409": "FAF"
+     },
+     "label": {
+      "at": "GENTO",
+      "dx": 100,
+      "dy": 20
+     },
+     "legs": [
+      {
+       "from": "GENTO",
+       "to": "PP406",
+       "alt": [
+        12000,
+        11000
+       ]
+      },
+      {
+       "from": "PP406",
+       "to": "PP407",
+       "type": "RF",
+       "center": "PPC02",
+       "turn": "L",
+       "alt": [
+        11000,
+        10000
+       ]
+      },
+      {
+       "from": "OBDOX",
+       "to": "PP407",
+       "alt": [
+        10000,
+        10000
+       ]
+      },
+      {
+       "from": "PP407",
+       "to": "PP408",
+       "alt": [
+        10000,
+        8100
+       ]
+      },
+      {
+       "from": "PP408",
+       "to": "PP409",
+       "type": "RF",
+       "center": "PPC03",
+       "turn": "R",
+       "alt": [
+        8100,
+        7200
+       ]
+      },
+      {
+       "from": "PP409",
+       "to": "PP410",
+       "type": "RF",
+       "center": "PPC03",
+       "turn": "R",
+       "alt": [
+        7200,
+        6500
+       ]
+      },
+      {
+       "from": "PP410",
+       "to": "RWY26",
+       "alt": [
+        6500,
+        5737
+       ]
+      }
+     ],
+     "missed": [
+      {
+       "from": "RWY26",
+       "to": "PP401",
+       "type": "DF",
+       "alt": [
+        5737,
+        8000
+       ]
+      },
+      {
+       "from": "PP401",
+       "to": "PPN",
+       "type": "DF",
+       "alt": [
+        8000,
+        11000
+       ]
+      },
+      {
+       "from": "PPN",
+       "to": "GENTO",
+       "alt": [
+        11000,
+        12000
+       ]
+      }
+     ]
+    },
+    {
+     "id": "CLO1L",
+     "kind": "SID",
+     "name": "CLO1L",
+     "roles": {
+      "PP905": ""
+     },
+     "label": {
+      "at": "PP905",
+      "dx": 45,
+      "dy": 55
+     },
+     "legs": [
+      {
+       "from": "RWY26",
+       "to": "PP901",
+       "alt": [
+        5687,
+        6300
+       ]
+      },
+      {
+       "from": "PP901",
+       "to": "PP905",
+       "type": "DF",
+       "alt": [
+        6300,
+        10000
+       ]
+      },
+      {
+       "from": "PP905",
+       "to": "CLO",
+       "alt": [
+        10000,
+        11000
+       ]
+      }
+     ],
+     "missed": []
+    }
+   ]
+  }
+ ]
+}
