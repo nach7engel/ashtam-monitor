@@ -12,18 +12,20 @@ from airports import nearby, compass
 from navroutes import affected, affected_multi, summary_lines
 import advisory as adv_mod
 import ctr as ctr_mod
+import procedures as proc_mod
 
 URL = os.getenv("ASHTAM_URL",
     "https://www.aerocivil.gov.co/proveedor_servicios/publicaciones/4410/ashtam/")
 ADVISORY_URL = os.getenv("ADVISORY_URL") or ("https://www.ospo.noaa.gov/products/atmosphere/"
                                               "vaac/volcanoes/PURACE.html")
-APP_NAME, VERSION, AUTHOR = "AshWatch", "1.0.3 (Beta)", "Dispatch Standards - Avianca Group"
+APP_NAME, VERSION, AUTHOR = "AshWatch", "1.1.0 (Beta)", "Dispatch Standards - Avianca Group"
 FOOT_GRAPH = f"By {AUTHOR} © 2026\n{APP_NAME}\nVersion {VERSION}"
 FOOT_TXT = f"{APP_NAME} v{VERSION} | By {AUTHOR} © 2026"
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
 FORCE = os.getenv("FORCE", "").lower() in ("1", "true", "yes")
 STATE = Path("state/last.json")
+NO_BASEMAP = False  # True: mapa sin costas/fronteras (si falla la descarga del fondo)
 MAP = Path("state/ashtam.png")
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -196,6 +198,16 @@ def ctr_for(block, adv):
     return ctr_mod.lines(zones, srcs, missing)
 
 
+def proc_for(block, adv):
+    """Procedimientos de la aerolínea afectados (texto) y bandera now/fc/''."""
+    ref = ref_point(block) if block else (adv["psn"] if adv and adv.get("psn") else None)
+    apts = proc_mod.airports_near(ref, 40)
+    if not apts:
+        return [], ""
+    res = proc_mod.evaluate(apts, plume_sources(block, adv))
+    return proc_mod.lines(res, SHORT), proc_mod.flags(res)
+
+
 ADV_STYLE = {"OBS": ("#6A1B9A", "--"), "EST": ("#6A1B9A", "--"), "+6": ("#1565C0", (0, (4, 1.5, 1, 1.5))),
              "+12": ("#2E7D32", ":"), "+18": ("#616161", (0, (1, 3)))}
 
@@ -221,18 +233,29 @@ def make_map(block, path, adv=None):
     zones = ctr_mod.zones_near(ref, 40)
     zres = {z["icao"] + z.get("kind", "CTR"): ctr_mod.evaluate(z, srcs) for z in zones}
     zpts = [pt for z in zones for pt in z["_poly"]]
-    allpts = poly + volcano + advpts + zpts + [(x["lat"], x["lon"]) for x in apts] + aff["pts"]
+    try:
+        papts = proc_mod.airports_near(ref, 40)
+        pres = proc_mod.evaluate(papts, srcs)
+        ppts = proc_mod.points(papts)
+    except Exception as e:  # los procedimientos nunca deben impedir el mapa
+        print("Procedimientos (mapa): ERROR ->", repr(e))
+        papts, pres, ppts = [], [], []
+    allpts = poly + volcano + advpts + zpts + ppts + [(x["lat"], x["lon"]) for x in apts] + aff["pts"]
     if not allpts:
         return False
     lats = [p[0] for p in allpts]; lons = [p[1] for p in allpts]
     span = max(max(lats) - min(lats), max(lons) - min(lons), 0.3)
     half = span / 2 + max(0.15, span * 0.15)
-    clat = (max(lats) + min(lats)) / 2; clon = (max(lons) + min(lons)) / 2
-    ext = [clon - half, clon + half, clat - half, clat + half]
+    clon = (max(lons) + min(lons)) / 2
+    # el espacio libre queda arriba, donde va la leyenda (arriba a la izquierda)
+    bottom = min(lats) - (half - span / 2) * 0.5
+    ext = [clon - half, clon + half, bottom, bottom + 2 * half]
     code = (field(block, "E") if block else (adv or {}).get("color", "")).upper()
     color = {"RED": "red", "ORANGE": "darkorange", "YELLOW": "gold",
              "GREEN": "green"}.get(code, "darkorange" if block else "#6A1B9A")
     try:
+        if NO_BASEMAP:
+            raise ImportError("fondo desactivado")
         import cartopy.crs as ccrs, cartopy.feature as cf
         fig = plt.figure(figsize=(8, 8))
         ax = plt.axes(projection=ccrs.PlateCarree())
@@ -320,6 +343,11 @@ def make_map(block, path, adv=None):
     if aff["pieces"]:
         handles.append(Line2D([], [], color="#C00000", lw=2.0,
                               label="Aerovía afectada (tramo dentro de la pluma)"))
+    # Procedimientos de la aerolínea (APP/SID) y pista
+    try:
+        handles += proc_mod.draw(ax, pres, kw, xc, pe.withStroke(linewidth=2.6, foreground="white"))
+    except Exception as e:
+        print("Procedimientos (dibujo): ERROR ->", repr(e))
     for v in aff["vors"]:
         ax.plot(v["lon"], v["lat"], "D", color="#C00000", ms=8,
                 markeredgecolor="white", zorder=6, **kw)
@@ -338,9 +366,14 @@ def make_map(block, path, adv=None):
     if adv and block:
         title += f"\nAdvisory VAAC {adv['nr']} | DTG {adv['dtg']}"
     ax.set_title(title, fontsize=10)
+    leg = None
     if handles:
-        ax.legend(handles=handles, loc="upper left", fontsize=7.5, framealpha=0.92,
-                  handlelength=4.2)
+        leg = ax.legend(handles=handles, loc="upper left", fontsize=7.5, framealpha=0.92,
+                        handlelength=4.2)
+    try:
+        proc_mod.badges(ax, pres, xc, leg)
+    except Exception as e:
+        print("Procedimientos (placas): ERROR ->", repr(e))
     fig.text(0.5, 0.0, FOOT_GRAPH, ha="center", va="top", fontsize=8,
              color="#444444", linespacing=1.3)
     fig.savefig(path, dpi=130, bbox_inches="tight")
@@ -391,7 +424,7 @@ def send_email(subject, body, images):
     to = [x.strip() for x in os.getenv("EMAIL_TO", "").split(",") if x.strip()]
     if not (user and pwd and to):
         print("Correo: sin configurar, se omite.")
-        return True
+        return None
     host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
     port = int(os.getenv("SMTP_PORT") or "587")
     msg = EmailMessage()
@@ -531,6 +564,16 @@ def main():
     elif ADVISORY_URL:
         secs.append((False, "=== ADVISORY VAAC ===\nNo se pudo leer en esta ejecución."))
     secs.sort(key=lambda x: not x[0])  # lo que cambió, primero
+    proc_txt, proc_flag = [], ""
+    for b_, a_ in pairs:
+        try:
+            l_, f_ = proc_for(b_, a_)
+        except Exception as e:
+            print("Procedimientos: ERROR ->", repr(e))
+            l_, f_ = ["no se pudieron evaluar (ver registro)"], ""
+        proc_txt += l_
+        if f_ == "now" or (f_ == "fc" and not proc_flag):
+            proc_flag = f_
     if ctr_cur:
         title += " | PLUMA EN " + ", ".join(dict.fromkeys(ctr_cur))
     elif ctr_fc:
@@ -550,6 +593,13 @@ def main():
                  + "\nRutas según AIP Colombia AIRAC 67/24 (nov 2024); verifique con la carta vigente.")
     if ctr_txt:
         body += "\n\n=== CTR / ATZ (AIP) ===\n" + "\n".join(ctr_txt)
+    if proc_txt:
+        body += ("\n\n=== PROCEDIMIENTOS AEROLÍNEA (AIP) ===\n" + "\n".join(proc_txt)
+                 + "\nVerifique con la carta vigente.")
+    if proc_flag == "now":
+        title += " | APP/SID AFECTADO"
+    elif proc_flag == "fc":
+        title += " | APP/SID en pronóstico"
     body += "\n\n" + FOOT_TXT
 
     if pairs and pairs[0][0]:
@@ -566,28 +616,33 @@ def main():
         try:
             drawn = make_map(b, path, a)
         except Exception as e:
-            print("Mapa: ERROR ->", repr(e))
-            drawn = False
+            print("Mapa: ERROR ->", repr(e), "| reintento sin fondo de costas/fronteras")
+            global NO_BASEMAP
+            NO_BASEMAP = True
+            try:
+                drawn = make_map(b, path, a)
+            except Exception as e2:
+                print("Mapa: ERROR ->", repr(e2))
+                drawn = False
         if drawn:
             cap = " | ".join(x for x in [
                 (field(b, "A") + " - " + field(b, "E")) if b else "",
                 f"Advisory {a['nr']}" if a else ""] if x)
             maps.append((path, cap))
-    ok = []
+    ntfy_ok = False
     try:
         ntfy_text(title, body, link, repo_url)
+        ntfy_ok = True  # el texto salió; un fallo del mapa no anula el aviso
         for path, cap in maps:
             ntfy_image(path, cap)
-        ok.append(True)
     except Exception as e:
         print("ntfy: ERROR ->", repr(e))
-        ok.append(False)
     mail = body + "\n\nSkyVector: " + link + "\nASHTAM: " + URL + "\nAdvisory: " + ADVISORY_URL
     if repo_url:
         mail += f"\nRepositorio: {repo_url}"
-    ok.append(send_email(title, mail, [m[0] for m in maps]))
-    if not any(ok):
-        sys.exit("No se pudo enviar por ningún canal.")
+    mail_ok = send_email(title, mail, [m[0] for m in maps])  # None = correo sin configurar
+    if not ntfy_ok and mail_ok is not True:
+        sys.exit("No salió ningún aviso: no guardo el estado, se reintenta en la próxima ejecución.")
     STATE.write_text(json.dumps({
         "ashtam": {"hash": ash_hash or old_ash.get("hash"),
                    "validity": data["validity"] if data else old_ash.get("validity", ""),
