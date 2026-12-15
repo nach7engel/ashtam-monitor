@@ -398,14 +398,100 @@ def cut_bytes(text, n=3990):
     return b[:room].decode("utf-8", "ignore") + "…" + tail
 
 
-def ntfy_text(title, message, click, repo_url=None):
-    r = requests.post(NTFY_SERVER, timeout=30, json={
-        "topic": NTFY_TOPIC, "title": title, "message": cut_bytes(message),
-        "priority": 4, "tags": ["volcano", "warning"], "click": click,
-        "actions": [{"action": "view", "label": "Ver ASHTAM", "url": URL},
-                    {"action": "view", "label": "Advisory", "url": ADVISORY_URL}]
-                   + ([{"action": "view", "label": "Repositorio", "url": repo_url}] if repo_url else [])})
+def _ntfy_check(r):
+    """Si ntfy rechaza el envío, deja en el registro el motivo exacto que responde."""
+    if r.status_code >= 400:
+        print(f"ntfy respondió {r.status_code}: {r.text[:300]}")
     r.raise_for_status()
+
+
+APNS_MAX = 3800  # Apple descarta (sin avisar) un push de más de 4096 bytes; se deja margen
+
+
+def apns_bytes(p):
+    """Tamaño aproximado del push que ntfy.sh manda al iPhone (vía Firebase/APNs).
+    ntfy copia el mensaje COMPLETO + título + click + botones al push, y si pasa de
+    4 KB Apple lo descarta: el texto no llega al iPhone aunque ntfy respondió 200."""
+    acts = json.dumps([{"id": "x" * 10, "action": a["action"], "label": a["label"],
+                        "clear": False, "url": a["url"]} for a in p["actions"]],
+                      separators=(",", ":"), ensure_ascii=False)
+    data = {"id": "x" * 12, "time": "1765000000", "event": "message", "topic": p["topic"],
+            "sequence_id": "x" * 12, "priority": str(p["priority"]), "tags": ",".join(p["tags"]),
+            "click": p["click"], "icon": "", "title": p["title"], "message": p["message"],
+            "content_type": "", "encoding": "", "actions": acts}
+    s = json.dumps({"aps": {"alert": {"title": p["title"], "body": p["message"][:100]},
+                            "mutable-content": 1}, **data}, separators=(",", ":"), ensure_ascii=False)
+    return len(s.encode("utf-8")) + 5 * sum(s.count(c) for c in "<>&") + 200  # 200: claves de Firebase
+
+
+ANALYSIS_HDRS = ("=== AEROVÍAS", "=== CTR", "=== PROCEDIMIENTOS")
+
+
+def split_official(message):
+    """Separa el texto oficial (ASHTAM + Advisory tal como se publican) del análisis del monitor."""
+    body = message[:-len(FOOT_TXT)].rstrip() if message.endswith(FOOT_TXT) else message
+    cut = min([i for i in (body.find("\n\n" + h) for h in ANALYSIS_HDRS) if i >= 0] or [len(body)])
+    return body[:cut].strip(), body[cut:].strip()
+
+
+def ntfy_text(title, message, click, repo_url=None):
+    """Envía el texto COMPLETO, sin resumir ni recortar nada.
+    - Si cabe en el aviso del iPhone: un solo mensaje.
+    - Si no: 1/N = ASHTAM y Advisory oficiales; 2/N... = aerovías, CTR/ATZ y procedimientos.
+      Se divide por secciones (y, solo si una sección sola no cabe, por líneas)."""
+    base = {"topic": NTFY_TOPIC, "title": title, "priority": 4, "tags": ["volcano", "warning"],
+            "click": click,
+            "actions": [{"action": "view", "label": "Ver ASHTAM", "url": URL},
+                        {"action": "view", "label": "Advisory", "url": ADVISORY_URL}]
+                       + ([{"action": "view", "label": "Repositorio", "url": repo_url}] if repo_url else [])}
+    rest = {**base, "actions": []}  # los mensajes 2/N... van sin botones (ya están en el 1/N): más espacio
+    t_rest = f"{APP_NAME} (9/9): impacto en aerovías, CTR y procedimientos"
+    pad = "\n\n(Continúa en el mensaje 9/9.)\n\n" + FOOT_TXT
+
+    def fits(t, msg, b=None):
+        return apns_bytes({**(b or base), "title": t, "message": msg}) <= APNS_MAX
+
+    def pack(text, t, b=None):
+        """Agrupa secciones en mensajes que quepan; nunca corta una línea."""
+        units = []
+        for sec in re.split(r"\n\n(?==== )", text):
+            if fits(t, sec + pad, b):
+                units.append(sec)
+                continue
+            cur = ""  # sección demasiado larga: se parte por líneas
+            for line in sec.split("\n"):
+                if cur and not fits(t, cur + "\n" + line + pad, b):
+                    units.append(cur)
+                    cur = line
+                else:
+                    cur = (cur + "\n" + line) if cur else line
+            if cur:
+                units.append(cur)
+        out, cur = [], ""
+        for u in units:
+            if cur and not fits(t, cur + "\n\n" + u + pad, b):
+                out.append(cur)
+                cur = u
+            else:
+                cur = (cur + "\n\n" + u) if cur else u
+        return out + ([cur] if cur else [])
+
+    if fits(title, message):
+        msgs = [(title, message, base)]
+    else:
+        official, analysis = split_official(message)
+        parts = pack(official, title + " (9/9)") + (pack(analysis, t_rest, rest) if analysis else [])
+        n = len(parts)
+        msgs = []
+        for i, txt in enumerate(parts, 1):
+            t = f"{title} ({i}/{n})" if i == 1 else f"{APP_NAME} ({i}/{n}): impacto en aerovías, CTR y procedimientos"
+            more = f"\n\n(Continúa en el mensaje {i + 1}/{n}.)" if i < n else ""
+            msgs.append((t, txt + more + "\n\n" + FOOT_TXT, base if i == 1 else rest))
+    for t, msg, b in msgs:
+        p = {**b, "title": t, "message": msg}
+        print(f"ntfy texto: {len(msg.encode())} bytes, aviso iPhone aprox. {apns_bytes(p)} bytes (máx. 4096)")
+        r = requests.post(NTFY_SERVER, timeout=30, json=p)
+        _ntfy_check(r)
 
 
 def ntfy_image(path, caption):
